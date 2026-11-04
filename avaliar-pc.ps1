@@ -2,7 +2,7 @@
 # AVALIAR PC - checklist de entrega / antes do estoque   (IG Networks / TI)
 # ----------------------------------------------------------------------------
 # Para quando um PC vai ser GUARDADO no estoque ou ENTREGUE a outra pessoa:
-# passa um pente por bateria, carga/lentidao, temperatura, camera, som,
+# passa um pente por ficha tecnica (RAM/disco/video/tela), bateria, carga/lentidao, temperatura, camera, som,
 # dispositivos (teclado/mouse/touchpad) e rede, e diz num relampago se esta
 # PRONTO ou se tem algo a olhar.
 #
@@ -302,10 +302,98 @@ function Test-Rede {
     return $o
 }
 
+# ===================== FICHA TECNICA (so leitura) =====================
+# RAM, disco, video, tela, CPU e sistema - o que pesa no valor/uso do PC.
+function Get-Ficha {
+    $f = [System.Collections.Generic.List[string]]::new()
+
+    # --- Processador ---
+    $cpu = Safe { Get-CimInstance Win32_Processor -ErrorAction Stop | Select-Object -First 1 }
+    if ($cpu) {
+        $nome = ($cpu.Name -replace '\s+', ' ').Trim()
+        $ger = ''
+        if ($nome -match 'i[3579]-(\d{4,5})') {
+            $n = $Matches[1]
+            $g = if ($n.Length -eq 5) { $n.Substring(0,2) } else { $n.Substring(0,1) }
+            $ger = " - Intel ${g}a geracao"
+        } elseif ($nome -match 'Ryzen \d (\d)\d{3}') {
+            $ger = " - AMD Ryzen serie $($Matches[1])000"
+        }
+        $f.Add(("Processador : {0}{1} ({2} nucleos / {3} threads)" -f $nome, $ger, $cpu.NumberOfCores, $cpu.NumberOfLogicalProcessors))
+    }
+
+    # --- Sistema ---
+    $os = Safe { Get-CimInstance Win32_OperatingSystem -ErrorAction Stop }
+    $dv = Safe { (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -ErrorAction Stop).DisplayVersion }
+    if ($os) {
+        $cap = $os.Caption
+        if ([int]$os.BuildNumber -ge 22000) { $cap = $cap -replace 'Windows 10', 'Windows 11' }
+        $f.Add(("Sistema     : {0} {1} (build {2}, {3})" -f $cap, $dv, $os.BuildNumber, $os.OSArchitecture))
+    }
+
+    # --- Memoria RAM ---
+    $cs   = Safe { Get-CimInstance Win32_ComputerSystem -ErrorAction Stop }
+    $mods = @(Safe { Get-CimInstance Win32_PhysicalMemory -ErrorAction Stop })
+    $arr  = Safe { Get-CimInstance Win32_PhysicalMemoryArray -ErrorAction Stop | Select-Object -First 1 }
+    $tipos = @{ 20='DDR'; 21='DDR2'; 24='DDR3'; 26='DDR4'; 29='LPDDR3'; 30='LPDDR4'; 34='DDR5'; 35='LPDDR5' }
+    if ($mods.Count -gt 0) {
+        $totGB = [math]::Round((($mods | Measure-Object Capacity -Sum).Sum) / 1GB)
+        $t = $tipos[[int]$mods[0].SMBIOSMemoryType]; if (-not $t) { $t = 'tipo ?' }
+        $vel = $mods[0].ConfiguredClockSpeed; if (-not $vel) { $vel = $mods[0].Speed }
+        $slots = if ($arr -and $arr.MemoryDevices) { " - $($mods.Count) de $($arr.MemoryDevices) slot(s) ocupado(s)" } else { " - $($mods.Count) modulo(s)" }
+        $f.Add(("Memoria RAM : {0} GB {1} {2} MHz{3}" -f $totGB, $t, $vel, $slots))
+        foreach ($m in $mods) {
+            $sold = if ($t -like 'LP*' -or [int]$m.FormFactor -eq 0 -or [int]$m.FormFactor -eq 2) { ' (provavelmente SOLDADA)' } else { '' }
+            $f.Add(("              - {0}: {1} GB{2}" -f $m.DeviceLocator, [math]::Round($m.Capacity / 1GB), $sold))
+        }
+    } elseif ($cs) {
+        $f.Add(("Memoria RAM : {0} GB (detalhe dos modulos indisponivel)" -f [math]::Round($cs.TotalPhysicalMemory / 1GB)))
+    }
+
+    # --- Armazenamento ---
+    $pds = @(Safe { Get-PhysicalDisk -ErrorAction Stop | Where-Object { $_.BusType -ne 'USB' } })
+    if ($pds.Count -gt 0) {
+        foreach ($d in $pds) {
+            $tipo = switch ("$($d.MediaType)") { 'SSD' { 'SSD' } 'HDD' { 'HD (disco mecanico)' } default { 'tipo ?' } }
+            if ("$($d.BusType)" -eq 'NVMe') { $tipo = 'SSD NVMe' }
+            $f.Add(("Armazenam.  : {0} {1} GB - {2} - saude: {3}" -f $tipo, [math]::Round($d.Size / 1GB), $d.FriendlyName, $d.HealthStatus))
+        }
+    } else {
+        foreach ($d in @(Safe { Get-CimInstance Win32_DiskDrive -ErrorAction Stop | Where-Object { $_.InterfaceType -ne 'USB' } })) {
+            $f.Add(("Armazenam.  : {0} GB - {1} (SSD/HD nao identificado)" -f [math]::Round($d.Size / 1GB), $d.Model))
+        }
+    }
+    $c = Safe { Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='C:'" -ErrorAction Stop }
+    if ($c) { $f.Add(("              - C: livre {0} GB de {1} GB" -f [math]::Round($c.FreeSpace / 1GB), [math]::Round($c.Size / 1GB))) }
+
+    # --- Placa de video ---
+    foreach ($v in @(Safe { Get-CimInstance Win32_VideoController -ErrorAction Stop })) {
+        if ($v.Name -match 'Microsoft Basic|Remote|Virtual|DisplayLink|Parsec|Mirage') { continue }
+        $ded = if ($v.Name -match 'NVIDIA|GeForce|Quadro|RTX|GTX|Radeon RX|Radeon Pro|Arc A') { 'DEDICADA' } else { 'integrada' }
+        $f.Add(("Placa video : {0} - {1} (driver {2})" -f $v.Name, $ded, $v.DriverVersion))
+    }
+
+    # --- Tela ---
+    $vc = Safe { Get-CimInstance Win32_VideoController -ErrorAction Stop | Where-Object { $_.CurrentHorizontalResolution } | Select-Object -First 1 }
+    $mon = Safe { Get-CimInstance -Namespace root\wmi -ClassName WmiMonitorBasicDisplayParams -ErrorAction Stop | Select-Object -First 1 }
+    $pol = ''
+    if ($mon -and $mon.MaxHorizontalImageSize -gt 0) {
+        $pol = " - ~{0}`"" -f [math]::Round([math]::Sqrt([math]::Pow($mon.MaxHorizontalImageSize,2) + [math]::Pow($mon.MaxVerticalImageSize,2)) / 2.54, 1)
+    }
+    if ($vc) {
+        $w = [int]$vc.CurrentHorizontalResolution; $h = [int]$vc.CurrentVerticalResolution
+        $cls = if ($w -ge 3840) { '4K' } elseif ($w -ge 2560) { 'QHD/2K' } elseif ($w -ge 1920) { 'Full HD' } elseif ($w -ge 1600) { 'HD+' } else { 'HD' }
+        $f.Add(("Tela        : {0}x{1} ({2}){3} - resolucao atual da tela principal" -f $w, $h, $cls, $pol))
+    }
+
+    return $f
+}
+
 # ===================== RODAR =====================
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 
+Passo 'Ficha tecnica (RAM, disco, video, tela)...'; $FICHA = Get-Ficha
 Passo 'Bateria...';                 $RES.Add((Test-Bateria))
 Passo 'Dispositivos (teclado/mouse)...'; $RES.Add((Test-Dispositivos))
 Passo 'Rede...';                    $RES.Add((Test-Rede))
@@ -334,6 +422,11 @@ if ($sis)  { W ("Modelo: {0} {1}" -f $sis.Manufacturer, $sis.Model) }
 if ($bios) { W ("Serial: {0}" -f $bios.SerialNumber) }
 W ("=" * 64)
 W ""
+W "FICHA TECNICA:"
+foreach ($ln in $FICHA) { W ("  " + $ln) }
+$rb = $RES | Where-Object { $_.Nome -eq 'Bateria' } | Select-Object -First 1
+if ($rb) { W ("  Bateria     : " + $rb.Resumo) }
+W ""
 W ("VEREDITO: " + $veredito)
 W ""
 W "RESUMO (semaforo):"
@@ -354,7 +447,11 @@ W ("=" * 64)
 W "Voce e um tecnico de TI. Acima esta a avaliacao de um notebook que vai para"
 W "o estoque ou para outra pessoa. Para cada item com luz AMARELO ou VERMELHO,"
 W "diga em 1 linha o que provavelmente e e o que fazer antes de entregar."
-W "Priorize o que impede a entrega. Responda em portugues, curto."
+W "Priorize o que impede a entrega. Depois monte uma FICHA RESUMIDA em"
+W "tabela (Informacao | Resultado): modelo, processador e geracao, memoria RAM"
+W "(e se da para ampliar), armazenamento (SSD/HD e GB), placa de video"
+W "(integrada/dedicada), tela, sistema, bateria e os testes de webcam/audio/"
+W "teclado/Wi-Fi. Responda em portugues, curto."
 Safe { $L | Out-File -FilePath $txt -Encoding UTF8 }
 
 Write-Host ""
