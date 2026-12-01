@@ -474,7 +474,10 @@ try {
     # Defender/MpDefender/NisSrv REALMENTE moram em ProgramData -> sem essa lista a
     # heuristica apitava em 18/18 maquinas (medido no 1o lote, 18/08/2026).
     $normal = 'dropbox|onedrive|slack|teams|zoom|chrome|edge|adobe|docker|steam|spotify|discord|cursor|postman|whatsapp|google|anydesk|keepass|expressvpn|nvidia|intel|lenovo|dell|edgeupdate|windows defender|mpdefendercoreservice|msmpeng|nissrv|mdcoresvc|myasus'
-    $servicos | Where-Object { ($_.PathName -match 'ProgramData|\\Users\\') -and ($_.PathName -notmatch $normal) } | ForEach-Object {
+    # Ativadores de Windows/Office nao licenciados (MAS/KMS): tarefa/servico de REATIVACAO.
+    # Padrao conhecido na frota LATAM - nao e acesso remoto nem persistencia de invasor.
+    $ativador = 'Activation-Renewal|Activation_task|Online_KMS|AutoPico|KMS_VL_ALL|\\MAS\\|Microsoft Activation|KMSpico|HWID'
+    $servicos | Where-Object { ($_.PathName -match 'ProgramData|\\Users\\') -and ($_.PathName -notmatch $normal) -and ($_.PathName -notmatch $ativador) } | ForEach-Object {
         $pr = Procedencia $_.PathName
         $ruim = ProcRuim $pr
         Add-Achado 'servico-local-incomum' 'C' $(if ($ruim) {'ALTO'} else {'INFO'}) "Servico rodando de local incomum: $($_.Name)" @(
@@ -486,7 +489,12 @@ try {
     try {
     Get-ScheduledTask | Where-Object { $_.State -ne 'Disabled' } | ForEach-Object {
         $exec = ($_.Actions | Where-Object { $_.Execute }).Execute -join ' '
-        if ($exec -match 'ProgramData|\\Users\\' -and $exec -notmatch $normal) {
+        if ($exec -match $ativador -or $_.TaskName -match $ativador) {
+            Add-Achado 'ativador-windows' 'C' 'INFO' "Ativador de Windows/Office: $($_.TaskName)" @(
+                "executa = $exec", "estado  = $($_.State)"
+            ) 'Tarefa de reativacao de um ativador de Windows/Office nao licenciado (MAS/KMS). Padrao conhecido na frota LATAM - nao e acesso remoto nem persistencia de invasor.' 'Nada a fazer pela seguranca. Regularizar a licenca, se quiser, e outro assunto (nao urgente).'
+        }
+        elseif ($exec -match 'ProgramData|\\Users\\' -and $exec -notmatch $normal) {
             $pr = Procedencia $exec
             $ruim = ProcRuim $pr
             Add-Achado 'tarefa-local-incomum' 'C' $(if ($ruim) {'ALTO'} else {'INFO'}) "Tarefa agendada de local incomum: $($_.TaskName)" @(
